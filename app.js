@@ -7,6 +7,8 @@ const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KEY = 'plate.v1';
 const OFF = 'https://world.openfoodfacts.org';
 const OFF_FIELDS = 'code,product_name,brands,nutriments,serving_size,serving_quantity';
+const DEFAULT_MODEL = 'gemini-flash-lite-latest'; // Google's alias for the newest fast model
+const RETIRED_MODELS = ['gemini-2.5-flash'];
 const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -33,7 +35,7 @@ function guessMeal() {
 
 /* ---------- state ---------- */
 function defaultState() {
-  return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: 'gemini-2.5-flash', hideInstall: false } };
+  return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
 function load() {
   const d = defaultState();
@@ -44,6 +46,7 @@ function load() {
   return d;
 }
 let S = load();
+if (!S.settings.model || RETIRED_MODELS.includes(S.settings.model)) S.settings.model = DEFAULT_MODEL;
 function save() {
   for (const k of Object.keys(S.days)) if (!S.days[k].length) delete S.days[k];
   try { localStorage.setItem(KEY, JSON.stringify(S)); } catch { toast('Could not save. Is the phone storage full?'); }
@@ -823,14 +826,20 @@ Use short, plain names (e.g. "Grilled chicken breast"). Portion is a human descr
     contents: [{ role: 'user', parts }],
     generationConfig: { temperature: 0.2, responseMimeType: 'application/json', responseSchema: { type: 'OBJECT', properties: { items: { type: 'ARRAY', items: item } }, required: ['items'] } },
   };
-  const model = (S.settings.model || 'gemini-2.5-flash').trim();
-  const r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.geminiKey }, body: JSON.stringify(body),
+  let model = (S.settings.model || DEFAULT_MODEL).trim();
+  const call = m => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.geminiKey.trim() }, body: JSON.stringify(body),
   });
+  let r = await call(model);
+  if (r.status === 404 && model !== DEFAULT_MODEL) {
+    // The chosen model was retired: fall back to the default and remember it.
+    model = DEFAULT_MODEL; r = await call(model);
+    if (r.ok) { S.settings.model = model; save(); }
+  }
   const j = await r.json().catch(() => ({}));
   if (!r.ok) {
     const m = j.error?.message || 'HTTP ' + r.status;
-    if (r.status === 400 && /api key/i.test(m)) throw new Error('The Gemini key was rejected. Check it in Settings.');
+    if ((r.status === 400 || r.status === 401 || r.status === 403) && /api key|credential|permission|unauthenticated/i.test(m)) throw new Error('The Gemini key was rejected. Check it in Settings.');
     if (r.status === 429) throw new Error('The free Gemini limit was reached. Wait a minute and try again.');
     if (r.status === 404) throw new Error(`The model "${model}" was not found. Check the model name in Settings.`);
     throw new Error(m);

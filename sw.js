@@ -1,5 +1,5 @@
 /* Offline support: keep the app itself cached; food lookups and AI always go to the network. */
-const CACHE = 'plate-v1';
+const CACHE = 'plate-v2';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'foods.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const SCANNER = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
 
