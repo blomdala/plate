@@ -1,7 +1,7 @@
 /* Offline support: keep the app itself cached; food lookups and AI always go to the network. */
-const CACHE = 'plate-v5';
+const CACHE = 'plate-v6';
 const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'foods.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
-const SCANNER = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+const SCANNER = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/'; // same address in app.js
 
 self.addEventListener('install', e => {
   e.waitUntil(caches.open(CACHE).then(c => c.addAll(SHELL.map(u => new Request(u, { cache: 'reload' })))).then(() => self.skipWaiting()));
@@ -19,7 +19,7 @@ self.addEventListener('fetch', e => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
       return res;
     }).catch(() => caches.match(req, { ignoreSearch: true }).then(r => r || caches.match('index.html'))));
-  } else if (req.url === SCANNER) {
+  } else if (req.url.startsWith(SCANNER)) {
     e.respondWith(caches.match(req).then(r => r || fetch(req).then(res => {
       if (res.ok) { const copy = res.clone(); caches.open(CACHE).then(c => c.put(req, copy)); }
       return res;

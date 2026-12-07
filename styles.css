@@ -167,6 +167,8 @@ label.check input { width: 22px; height: 22px; flex: none; margin: 0; padding: 0
 .scan-top { position: absolute; top: calc(var(--top) + 8px); left: 12px; }
 .scan-bottom { position: absolute; left: 0; right: 0; bottom: 0; padding: 16px 16px calc(var(--bot) + 20px); color: #fff; text-align: center; }
 .scan-msg { font-weight: 600; margin: 0 0 12px; text-shadow: 0 1px 4px rgba(0,0,0,.6); }
+.btn.scan-photo { display: block; margin: 0 0 10px; color: var(--accent-ink); font-size: 16px; }
+.scan-info { margin: 8px 0 0; min-height: 14px; font-size: 11px; opacity: .7; }
 .manual { display: flex; gap: 8px; }
 .manual input { flex: 1; min-width: 0; padding: 12px; border-radius: 12px; border: 0; background: rgba(255,255,255,.92); color: #111; }
 

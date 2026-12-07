@@ -9,7 +9,7 @@ const OFF = 'https://world.openfoodfacts.org';
 const OFF_FIELDS = 'code,product_name,brands,nutriments,nutrition_data_per,serving_size,serving_quantity,serving_quantity_unit,product_quantity_unit';
 const DEFAULT_MODEL = 'gemini-flash-lite-latest'; // Google's alias for the newest fast model
 const RETIRED_MODELS = ['gemini-2.5-flash'];
-const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
+const ZXING_BASE = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/'; // same address in sw.js
 
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const r0 = n => Math.round(n || 0);
@@ -35,7 +35,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
-const VERSION = 5; // shown in Settings; keep in step with CACHE in sw.js
+const VERSION = 6; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -836,24 +836,54 @@ async function lookupBarcode(code, meal) {
 }
 
 /* ---------- barcode scanner ---------- */
-let zxingPromise;
-function loadZXing() {
-  return zxingPromise ||= new Promise((res, rej) => {
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+let readerPromise;
+function loadReader() {
+  return readerPromise ||= new Promise((res, rej) => {
     const s = document.createElement('script');
-    s.src = ZXING_URL;
-    s.onload = () => (window.ZXing ? res(window.ZXing) : rej(new Error('scanner missing')));
-    s.onerror = () => { zxingPromise = null; rej(new Error('Could not load the scanner')); };
+    s.src = ZXING_BASE + 'iife/reader/index.js';
+    s.crossOrigin = 'anonymous'; // lets the service worker keep a copy
+    s.onload = res;
+    s.onerror = () => rej(new Error('no scanner script'));
     document.head.appendChild(s);
-  });
+  }).then(async () => {
+    await ZXingWASM.prepareZXingModule({ overrides: { locateFile: f => ZXING_BASE + 'reader/' + f }, fireImmediately: true });
+    return ZXingWASM;
+  }).catch(e => { readerPromise = null; throw e; });
+}
+// Crisper edges for a slightly out-of-focus barcode. Done by hand because iOS Safari lacks canvas filters.
+function sharpen(im) {
+  const { width: w, height: h, data } = im, n = w * h, R = 2, K = 3;
+  const g = new Float32Array(n), out = new ImageData(w, h);
+  for (let i = 0; i < n; i++) g[i] = data[i * 4 + 1];
+  const box = (src, step, len, lines, lineStep) => {
+    const o = new Float32Array(n);
+    for (let q = 0; q < lines; q++) {
+      const at = k => src[q * lineStep + Math.min(len - 1, Math.max(0, k)) * step];
+      let t = 0;
+      for (let k = -R; k <= R; k++) t += at(k);
+      for (let k = 0; k < len; k++) { o[q * lineStep + k * step] = t / (2 * R + 1); t += at(k + R + 1) - at(k - R); }
+    }
+    return o;
+  };
+  let b = g;
+  for (let pass = 0; pass < 2; pass++) b = box(box(b, 1, w, h, w), w, h, w, 1);
+  for (let i = 0; i < n; i++) { out.data[i * 4] = out.data[i * 4 + 1] = out.data[i * 4 + 2] = g[i] + K * (g[i] - b[i]); out.data[i * 4 + 3] = 255; }
+  return out;
+}
+async function readCode(im) {
+  const Z = await loadReader();
+  for (const pic of [() => im, () => sharpen(im)]) {
+    const r = (await Z.readBarcodes(pic(), { formats: ['EAN13', 'EAN8', 'UPCA', 'UPCE'], tryHarder: true, maxNumberOfSymbols: 1 }))[0];
+    if (r?.isValid && r.text) return r.text; // 13 digits for UPC too, including the short codes on small cans
+  }
+  return '';
 }
 function openScanner(meal) {
-  let stopped = false, reader = null, stream = null, raf = 0;
-  const stop = () => {
-    stopped = true;
-    try { reader?.reset(); } catch { /* ignore */ }
-    stream?.getTracks().forEach(t => t.stop());
-    cancelAnimationFrame(raf);
-  };
+  let stopped = false, stream = null, run = 0, last = '', tries = 0, problem = '';
+  const halt = () => { run++; stream?.getTracks().forEach(t => t.stop()); stream = null; };
+  const onShow = () => { if (!document.hidden && !stopped && !busy && !live()) start(); };
+  const stop = () => { stopped = true; halt(); document.removeEventListener('visibilitychange', onShow); };
   const sh = sheet(`
     <div class="scan">
       <video playsinline muted autoplay></video>
@@ -861,10 +891,15 @@ function openScanner(meal) {
       <div class="scan-top"><button class="link light" data-x>Cancel</button></div>
       <div class="scan-bottom">
         <p class="scan-msg">Starting camera…</p>
+        <label class="btn scan-photo act-photo">Take a photo of the barcode<input type="file" accept="image/*" capture="environment"></label>
         <form class="manual"><input inputmode="numeric" autocomplete="off" placeholder="or type the barcode number"><button class="btn">Look up</button></form>
+        <p class="scan-info"></p>
       </div>
     </div>`, { cls: 'dark', onClose: stop });
-  const video = $('video', sh), msg = $('.scan-msg', sh);
+  const video = $('video', sh), msg = $('.scan-msg', sh), info = $('.scan-info', sh), box = $('.scan-frame', sh), photo = $('.scan-photo input', sh);
+  const cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+  let busy = false; // reading a still photo
+  const live = () => { const t = stream?.getVideoTracks()[0]; return !!t && t.readyState === 'live' && !t.muted && !video.paused; };
   const found = code => {
     if (stopped) return;
     stop();
@@ -877,39 +912,81 @@ function openScanner(meal) {
     const v = $('.manual input', sh).value.replace(/\D/g, '');
     if (v.length >= 6) found(v); else toast('Enter the full number under the barcode');
   });
-  const constraints = { video: { facingMode: 'environment', width: { ideal: 1280 }, height: { ideal: 720 } }, audio: false };
-  (async () => {
+  photo.addEventListener('change', async () => {
+    const file = photo.files[0]; photo.value = '';
+    if (!file) return;
+    busy = true; halt();
+    msg.textContent = 'Reading the photo…';
+    let why = "Couldn't find a barcode in that photo. Get all the bars in, sharp and flat, or type the number.";
     try {
-      const native = 'BarcodeDetector' in window && (await BarcodeDetector.getSupportedFormats().catch(() => [])).includes('ean_13');
-      if (native) {
-        stream = await navigator.mediaDevices.getUserMedia(constraints);
-        if (stopped) { stream.getTracks().forEach(t => t.stop()); return; }
-        video.srcObject = stream; await video.play();
-        msg.textContent = 'Point at the barcode';
-        const det = new BarcodeDetector({ formats: ['ean_13', 'ean_8', 'upc_a', 'upc_e'] });
-        const tick = async () => {
-          if (stopped) return;
-          try { const r = await det.detect(video); if (r[0]) { found(r[0].rawValue); return; } } catch { /* keep trying */ }
-          raf = requestAnimationFrame(tick);
-        };
-        tick();
-      } else {
-        const ZX = await loadZXing();
-        if (stopped) return;
-        const hints = new Map();
-        hints.set(ZX.DecodeHintType.POSSIBLE_FORMATS, [ZX.BarcodeFormat.EAN_13, ZX.BarcodeFormat.EAN_8, ZX.BarcodeFormat.UPC_A, ZX.BarcodeFormat.UPC_E]);
-        hints.set(ZX.DecodeHintType.TRY_HARDER, true);
-        reader = new ZX.BrowserMultiFormatReader(hints, 120);
-        await reader.decodeFromConstraints(constraints, video, res => { if (res) found(res.getText()); });
-        if (!stopped) msg.textContent = 'Point at the barcode';
+      for (const size of [1600, 2800, 800]) {
+        const c = await photoCanvas(file, size);
+        const code = await readCode(c.getContext('2d').getImageData(0, 0, c.width, c.height));
+        if (code) { found(code); return; }
       }
+    } catch (e) { why = /scanner|fetch|wasm/i.test(e.message) ? 'The scanner could not load. Check your internet, or type the number.' : e.message; }
+    busy = false;
+    if (stopped) return;
+    await start();
+    if (!stopped) msg.textContent = why;
+  });
+  // The part of the video behind the box on screen, plus a margin; every third look covers all that is visible.
+  const grab = () => {
+    const vw = video.videoWidth, vh = video.videoHeight, v = video.getBoundingClientRect(), b = box.getBoundingClientRect();
+    if (!vw || !vh || !v.width || video.readyState < 2) return null;
+    const k = Math.max(v.width / vw, v.height / vh), ox = (vw - v.width / k) / 2, oy = (vh - v.height / k) / 2;
+    const whole = tries % 3 === 2, m = b.height * 0.3;
+    const x = ox, w = v.width / k;
+    const y = whole ? oy : Math.max(0, oy + (b.top - v.top - m) / k), h = whole ? v.height / k : Math.min(vh - y, (b.height + 2 * m) / k);
+    const z = Math.min(1, 1200 / Math.max(w, h));
+    cv.width = Math.round(w * z); cv.height = Math.round(h * z);
+    cx.drawImage(video, x, y, w, h, 0, 0, cv.width, cv.height);
+    return cx.getImageData(0, 0, cv.width, cv.height);
+  };
+  async function start() {
+    halt();
+    const me = run, mine = () => !stopped && me === run;
+    try {
+      loadReader().catch(() => { /* reported by the loop */ });
+      const st = await navigator.mediaDevices.getUserMedia({ video: { facingMode: 'environment', width: { ideal: 1920 }, height: { ideal: 1080 } }, audio: false });
+      if (!mine()) { st.getTracks().forEach(t => t.stop()); return; }
+      stream = st; video.srcObject = st;
+      await video.play();
+      // iPhone lenses can't focus up close, so zoom in and let the phone stay further back.
+      const track = st.getVideoTracks()[0], caps = track.getCapabilities?.() || {};
+      if (caps.zoom?.max >= 2) await track.applyConstraints({ advanced: [{ zoom: 2 }] }).catch(() => { /* not supported */ });
     } catch (err) {
-      if (stopped) return;
-      msg.textContent = err && err.name === 'NotAllowedError'
-        ? 'Camera access is blocked. Allow it in Settings › Safari › Camera, or type the number below.'
-        : 'Camera unavailable. Type the barcode number below.';
+      if (mine()) msg.textContent = err && err.name === 'NotAllowedError'
+        ? 'Camera access is blocked. Allow it in Settings › Safari › Camera, or use one of these.'
+        : 'Camera unavailable. Use one of these instead.';
+      return;
     }
-  })();
+    if (mine()) { msg.textContent = 'Hold the phone 6 to 8 inches away, bars inside the box'; loop(mine); }
+  }
+  async function loop(mine) {
+    const t0 = Date.now();
+    let hinted = false;
+    while (mine()) {
+      try {
+        const im = grab();
+        if (im) {
+          tries++;
+          const code = await readCode(im);
+          if (!mine()) return;
+          if (code && code === last) { found(code); return; } // the same number twice, so a misread can't slip through
+          if (code) last = code;
+          problem = '';
+        } else problem = 'no picture';
+      } catch (e) { problem = e.message || String(e); } // never stop looking because of one bad frame
+      if (Date.now() - t0 > 8000 && mine()) {
+        if (!hinted) { hinted = true; msg.textContent = 'Not reading? Move back until the bars look sharp, or take a photo.'; }
+        info.textContent = `v${VERSION} · ${video.videoWidth}×${video.videoHeight} · ${tries} looks${problem ? ' · ' + problem : ''}`;
+      }
+      await sleep(last ? 20 : 80);
+    }
+  }
+  document.addEventListener('visibilitychange', onShow);
+  start();
 }
 
 /* ---------- AI (Gemini, optional) ---------- */
@@ -927,7 +1004,7 @@ function needKey() {
   $('[data-go]', sh).addEventListener('click', () => { while (stack.length) closeSheet(stack[stack.length - 1]); tab = 'settings'; render(); });
   return false;
 }
-function shrinkImage(file, max = 1024) {
+function photoCanvas(file, max) {
   return new Promise((res, rej) => {
     const url = URL.createObjectURL(file), im = new Image();
     const bad = () => { URL.revokeObjectURL(url); rej(new Error('Could not read that photo. Try another one.')); };
@@ -939,12 +1016,13 @@ function shrinkImage(file, max = 1024) {
       c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
       c.getContext('2d').drawImage(im, 0, 0, c.width, c.height);
       URL.revokeObjectURL(url);
-      res(c.toDataURL('image/jpeg', 0.82));
+      res(c);
     };
     im.onerror = () => { clearTimeout(timer); bad(); };
     im.src = url;
   });
 }
+const shrinkImage = async (file, max = 1024) => (await photoCanvas(file, max)).toDataURL('image/jpeg', 0.82);
 function openDescribe(meal) {
   const sh = sheet(`
     <header class="sh-head"><button class="link" data-x>Cancel</button><h2>Describe it</h2><span></span></header>
