@@ -35,7 +35,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
-const VERSION = 4; // shown in Settings; keep in step with CACHE in sw.js
+const VERSION = 5; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -125,8 +125,8 @@ function normalizeFood(f) {
   }
   f.per ||= s?.g > 0 && !a.g && a.ml && Math.abs(s.g - a.ml) < 1 ? 'ml' : 'g';
   if (s && s.g > 0 && !f.n100 && s.kcal != null) f.n100 = scale(s, 100 / s.g);
-  if (t?.kcal && f.n100) {
-    // Syrup and honey: the calories show whether the listing is really per 100 g or per 100 ml.
+  if (t?.kcal && f.n100 && f.src === 'off') {
+    // Syrup and honey from the database: the calories show whether the listing is really per 100 g or per 100 ml.
     const k = f.n100.kcal, byMl = t.kcal * t.d;
     const real = k > t.kcal * 0.85 && k < byMl * 1.2 ? (Math.abs(k - t.kcal) < Math.abs(k - byMl) ? 'g' : 'ml') : f.per;
     if (real !== f.per) {
@@ -288,6 +288,7 @@ function closeSheet(el) {
   const i = stack.indexOf(el); if (i >= 0) stack.splice(i, 1);
   setTimeout(() => el.remove(), 260);
 }
+const refreshSheets = () => stack.forEach(el => el._refresh?.());
 const mealChips = m => `<div class="chips meal-chips">${MEALS.map(x => `<button type="button" class="chip ${x === m ? 'on' : ''}" data-meal="${x}">${x}</button>`).join('')}</div>`;
 function bindMealChips(root, get, set) {
   root.addEventListener('click', e => {
@@ -591,6 +592,7 @@ function openAdd(meal = guessMeal()) {
     openAiReview(m, { file });
     photo.value = ''; // so picking the same photo again still counts as a change
   });
+  sh._refresh = draw;
   draw();
   return sh;
 }
@@ -609,6 +611,7 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
     <div class="sh-body">
       <div class="pname">${esc(f.name)}</div>
       ${f.brand ? `<div class="muted">${esc(f.brand)}</div>` : ''}
+      ${canEdit(lib()) ? '<button type="button" class="link edit-food" data-editfood>Edit food</button>' : ''}
       ${us.length > 1 ? `<div class="seg units">${us.map(u => `<button type="button" data-unit="${u}">${UNITS[u].tab}</button>`).join('')}</div>` : ''}
       <div class="qty">
         <button type="button" class="step" data-step="-1">−</button>
@@ -653,6 +656,10 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
     if (st) { qty = Math.max(0, r2(qty + UNITS[unit].step * +st.dataset.step)); draw(); return; }
     const q = t.closest('[data-q]');
     if (q) { qty = +q.dataset.q; draw(); return; }
+    if (t.closest('[data-editfood]')) {
+      openCustomFood({ food: lib(), onSaved: saved => { closeSheet(sh); if (saved) openPortion(saved, { meal: m, entry, onDone }); } });
+      return;
+    }
     if (t.closest('[data-star]')) {
       const l = S.foods[f.id] || remember(f, qty, unit);
       l.fav = !l.fav; save();
@@ -709,35 +716,60 @@ function openQuick(meal) {
   });
 }
 
-function openCustomFood({ meal = guessMeal(), barcode = '', name = '', note = '' } = {}) {
+// Foods you made yourself: custom, named quick adds and AI estimates. Database foods and basics are not editable.
+const canEdit = f => !!f && ['custom', 'quick', 'ai'].includes(f.src);
+const entriesOf = id => Object.values(S.days).flat().filter(e => e.foodId === id);
+
+// Pass food to edit a saved one; onSaved then gets the updated food, or null if it was deleted.
+function openCustomFood({ meal = guessMeal(), barcode = '', name = '', note = '', food: old = null, onSaved } = {}) {
+  const sv = old?.serving || {}, val = v => (old && v != null ? r2(v) : '');
+  const logged = old ? entriesOf(old.id).length : 0;
+  if (old) { name = old.name; barcode = old.barcode || ''; }
   const sh = sheet(`
-    <header class="sh-head"><button class="link" data-x>Cancel</button><h2>New food</h2><span></span></header>
+    <header class="sh-head"><button class="link" data-x>Cancel</button><h2>${old ? 'Edit food' : 'New food'}</h2><span></span></header>
     <form class="sh-body form">
       ${note ? `<p class="note">${esc(note)}</p>` : ''}
       ${barcode ? `<p class="muted">Barcode ${esc(barcode)}</p>` : ''}
       <label>Name<input name="name" required autocomplete="off" value="${esc(name)}" placeholder="e.g. Protein bar"></label>
-      <label>Brand (optional)<input name="brand" autocomplete="off"></label>
+      <label>Brand (optional)<input name="brand" autocomplete="off" value="${esc(old?.brand || '')}"></label>
       <div class="grid2">
-        <label>Serving<input name="label" autocomplete="off" value="1 serving" placeholder="1 bar"></label>
-        <label>Serving weight (g, optional)<input name="g" type="number" inputmode="decimal" step="any"></label>
+        <label>Serving<input name="label" autocomplete="off" value="${esc(sv.label || '1 serving')}" placeholder="1 bar"></label>
+        <label>Serving weight (g, optional)<input name="g" type="number" inputmode="decimal" step="any" value="${old?.per !== 'ml' && sv.g > 0 ? val(sv.g) : ''}"></label>
       </div>
       <p class="muted small">Copy these per serving from the nutrition label:</p>
       <div class="grid2">
-        <label>Calories<input name="kcal" type="number" inputmode="decimal" step="any" required></label>
-        <label>Protein (g)<input name="p" type="number" inputmode="decimal" step="any"></label>
-        <label>Carbs (g)<input name="c" type="number" inputmode="decimal" step="any"></label>
-        <label>Fat (g)<input name="f" type="number" inputmode="decimal" step="any"></label>
+        <label>Calories<input name="kcal" type="number" inputmode="decimal" step="any" required value="${val(sv.kcal)}"></label>
+        <label>Protein (g)<input name="p" type="number" inputmode="decimal" step="any" value="${val(sv.p)}"></label>
+        <label>Carbs (g)<input name="c" type="number" inputmode="decimal" step="any" value="${val(sv.c)}"></label>
+        <label>Fat (g)<input name="f" type="number" inputmode="decimal" step="any" value="${val(sv.f)}"></label>
       </div>
+      ${logged ? `<label class="check"><input type="checkbox" name="past" checked><span>Also fix the ${logged === 1 ? 'entry' : logged + ' entries'} already in your log</span></label>` : ''}
       <button class="btn big">Save food</button>
+      ${old ? '<button type="button" class="link danger center-block" data-delfood>Delete food</button>' : ''}
     </form>`);
+  $('[data-delfood]', sh)?.addEventListener('click', () => {
+    delete S.foods[old.id]; save();
+    closeSheet(sh); onSaved?.(null); refreshSheets();
+    toast(`Deleted ${old.name}. Your log is unchanged.`, () => { S.foods[old.id] = old; save(); refreshSheets(); });
+  });
   $('form', sh).addEventListener('submit', e => {
     e.preventDefault();
     const d = Object.fromEntries(new FormData(e.target));
     const g = num(d.g);
     const food = normalizeFood({
-      id: 'u:' + uid(), src: 'custom', barcode: barcode || undefined, name: d.name.trim(), brand: d.brand.trim(), n100: null,
+      id: old?.id || 'u:' + uid(), src: old?.src || 'custom', barcode: barcode || undefined, name: d.name.trim(), brand: d.brand.trim(), n100: null,
       serving: { label: d.label.trim() || '1 serving', g: g > 0 ? g : undefined, kcal: num(d.kcal), p: num(d.p), c: num(d.c), f: num(d.f) },
     });
+    if (old) {
+      Object.assign(old, food); // keeps favorite, last amount and use count
+      // Entries in a unit the food no longer has (its weight was removed) keep their numbers.
+      if (d.past) for (const e of entriesOf(old.id)) {
+        Object.assign(e, { name: old.name, brand: old.brand });
+        if (unitsOf(old).includes(e.unit)) { const { label, kcal, p, c, f } = makeEntry(old, e.qty, e.unit, e.meal); Object.assign(e, { label, kcal, p, c, f }); }
+      }
+      save(); render(); closeSheet(sh); onSaved?.(old); refreshSheets(); toast('Food saved');
+      return;
+    }
     S.foods[food.id] = { ...food, lastUsed: Date.now(), uses: 0 };
     save();
     closeSheet(sh);

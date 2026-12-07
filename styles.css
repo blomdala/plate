@@ -143,6 +143,9 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 .seg.units { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; }
 .seg.units button { padding: 9px 2px; font-size: 15px; }
 .note.rough { margin: 8px 0 0; }
+.edit-food { padding: 6px 0; }
+label.check { display: flex; align-items: center; gap: 10px; font-size: 15px; color: var(--ink); margin: 16px 0 4px; }
+label.check input { width: 22px; height: 22px; flex: none; margin: 0; padding: 0; accent-color: var(--accent); }
 .qty { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 14px; }
 .qty-in { width: 130px; text-align: center; font-size: 34px; font-weight: 700; border: 0; background: transparent; padding: 4px; }
 .step { width: 52px; height: 52px; border-radius: 50%; background: var(--soft); font-size: 28px; font-weight: 500; line-height: 1; }
