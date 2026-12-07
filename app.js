@@ -6,6 +6,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KEY = 'plate.v1';
 const OFF = 'https://world.openfoodfacts.org';
+const OFF_SEARCH = 'https://search.openfoodfacts.org/search'; // their newer search; the old one on world. is often overloaded
 const OFF_FIELDS = 'code,product_name,brands,nutriments,nutrition_data_per,serving_size,serving_quantity,serving_quantity_unit,product_quantity_unit';
 const DEFAULT_MODEL = 'gemini-flash-lite-latest'; // Google's alias for the newest fast model
 const RETIRED_MODELS = ['gemini-2.5-flash'];
@@ -35,7 +36,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
-const VERSION = 6; // shown in Settings; keep in step with CACHE in sw.js
+const VERSION = 7; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -143,6 +144,7 @@ function unitsOf(f) {
   const u = f.serving ? ['serving'] : [];
   if (!f.n100) return u;
   u.push('g', 'oz');
+  if (f.src === 'restaurant') return u;
   // Things you count or slice (a bagel, a steak) get no spoons or cups, unless their own label uses them.
   const { d, rough } = density(f);
   if (f.per !== 'ml' && rough && (cupRow(f)?.[1] === 0 || String(f.id).startsWith('c:'))) return u;
@@ -484,6 +486,9 @@ function copyYesterday(meal) {
 }
 
 /* ---------- add food ---------- */
+const plain = s => String(s || '').toLowerCase().replace(/['’®™]/g, '').replace(/[^a-z0-9%&.]+/g, ' ').trim();
+// What was typed, tidied for searching: "chic fil a", "chickfila" and "cfa" all mean Chick-fil-A.
+const searchText = q => plain(q).replace(/\bchi(?:ck|c|k)[ ]?fil+[ ]?(?:a|et|ay)\b|\bcfa\b/g, 'chick fil a').replace(/\bmc ?donald?s?\b/g, 'mcdonalds');
 function openAdd(meal = guessMeal()) {
   let m = meal;
   const sh = sheet(`
@@ -496,12 +501,12 @@ function openAdd(meal = guessMeal()) {
         <button class="act" data-a="describe">${I.chat}<span>Describe</span></button>
         <button class="act" data-a="quick">${I.bolt}<span>Quick add</span></button>
       </div>
-      <form class="search"><input type="search" placeholder="Search foods (eggs, Chobani, rice…)" enterkeyhint="search" autocomplete="off" autocorrect="off"></form>
+      <form class="search"><input type="search" placeholder="Search foods (eggs, Chobani, Chick-fil-A…)" enterkeyhint="search" autocomplete="off" autocorrect="off"></form>
       <div class="results"></div>
     </div>`);
   bindMealChips(sh, () => m, v => { m = v; });
   const input = $('.search input', sh), results = $('.results', sh);
-  let shown = [], timer, ctrl, onlineFor = '', online = null, onlineErr = '';
+  let shown = [], timer, ctrl, onlineFor = '', online = null, onlineErr = '', allFor = '';
   const cache = new Map();
 
   function row(f, i) {
@@ -528,17 +533,21 @@ function openAdd(meal = guessMeal()) {
       push('Recent', recent);
       if (!lib.length) push('Basics', COMMON.slice(0, 15).map(normalizeFood));
     } else {
-      const toks = q.split(/\s+/);
-      const hit = f => { const s = (f.name + ' ' + (f.brand || '')).toLowerCase(); return toks.every(t => s.includes(t)); };
+      const toks = searchText(q).split(' ');
+      const hit = f => { const s = plain(f.name + ' ' + (f.brand || '')); return toks.every(t => (t.length > 1 ? s.includes(t) : (' ' + s).includes(' ' + t))); };
       const mine = lib.filter(hit).sort((a, b) => (b.uses || 0) - (a.uses || 0));
       const ids = new Set(mine.map(f => f.id));
       const basics = COMMON.filter(f => !ids.has(f.id) && hit(f)).map(normalizeFood);
       push('Your foods', mine);
       push('Basics', basics);
-      if (onlineFor === q && online) push('Open Food Facts', online.filter(f => !ids.has(f.id)));
+      const eatOut = RESTAURANTS.filter(f => !ids.has(f.id) && hit(f)), few = eatOut.length > 25 && allFor !== q;
+      push('Restaurants', (few ? eatOut.slice(0, 20) : eatOut).map(f => normalizeFood(JSON.parse(JSON.stringify(f)))));
+      if (few) html += `<button class="link pad" data-all>Show all ${eatOut.length} menu items</button>`;
+      if (onlineFor === q && online) push('Open Food Facts', online.filter(f => !ids.has(f.id) && !(f.serving?.label === '1 order' && RESTAURANTS.some(r => plain(r.brand) === plain(f.brand))))); // the built-in menu is newer
       else if (q.length >= 3 && onlineFor !== q) html += `<p class="muted pad">Searching Open Food Facts…</p>`;
-      if (onlineFor === q && onlineErr) html += `<p class="muted pad">${esc(onlineErr)}</p>`;
-      if (onlineFor === q && online && !online.length && !mine.length && !basics.length) html += `<p class="muted pad">No matches.</p>`;
+      if (onlineFor === q && onlineErr) html += `<p class="muted pad">${esc(onlineErr)} <button class="link" data-retry>Try again</button></p>`;
+      if (onlineFor === q && online && !online.length && !onlineErr && !mine.length && !basics.length && !eatOut.length) html += `<p class="muted pad">No matches.</p>`;
+      if (q.length >= 3) html += `<button class="link pad" data-ai>Estimate "${esc(input.value.trim())}" with AI</button>`;
     }
     html += `<button class="link pad" data-new>+ Create a custom food</button>`;
     results.innerHTML = html;
@@ -552,7 +561,7 @@ function openAdd(meal = guessMeal()) {
       if (input.value.trim().toLowerCase() === q) { onlineFor = q; online = list; onlineErr = ''; draw(); }
     } catch (err) {
       if (err.name === 'AbortError') return;
-      if (input.value.trim().toLowerCase() === q) { onlineFor = q; online = []; onlineErr = 'Online search is unavailable right now. Try again in a minute.'; draw(); }
+      if (input.value.trim().toLowerCase() === q) { onlineFor = q; online = []; onlineErr = navigator.onLine === false ? 'You are offline, so only built-in and saved foods show.' : 'The online database is not answering.'; draw(); }
     }
   }
   input.addEventListener('input', () => {
@@ -574,6 +583,9 @@ function openAdd(meal = guessMeal()) {
       plus.classList.add('done'); setTimeout(() => plus.classList.remove('done'), 700);
       return;
     }
+    if (e.target.closest('[data-all]')) { allFor = input.value.trim().toLowerCase(); draw(); return; }
+    if (e.target.closest('[data-retry]')) { onlineFor = ''; onlineErr = ''; draw(); searchOnline(input.value.trim().toLowerCase()); return; }
+    if (e.target.closest('[data-ai]')) { if (needKey()) openAiReview(m, { text: input.value.trim() }); return; }
     if (e.target.closest('[data-new]')) { openCustomFood({ meal: m, name: input.value.trim() }); return; }
     const r = e.target.closest('.food-row');
     if (r) openPortion(shown[+r.dataset.i], { meal: m, onDone: () => { input.value = ''; draw(); } });
@@ -782,13 +794,15 @@ function offToFood(p) {
   const n = p.nutriments || {};
   const name = (p.product_name || '').trim();
   if (!name || !p.code) return null;
+  // The newer search gives brands as ["xx:Chobani"].
+  const brand = (Array.isArray(p.brands) ? p.brands : String(p.brands || '').split(',')).map(b => b.replace(/^[a-z]{2}:/, '').trim())[0] || '';
   const kj = v => (v == null || v === '' ? null : num(v) / 4.184);
   const kcal100 = n['energy-kcal_100g'] != null && n['energy-kcal_100g'] !== '' ? num(n['energy-kcal_100g']) : kj(n.energy_100g);
   const kcalS = n['energy-kcal_serving'] != null && n['energy-kcal_serving'] !== '' ? num(n['energy-kcal_serving']) : kj(n.energy_serving);
   if (kcal100 == null && kcalS == null) return null;
   const sg = num(p.serving_quantity) || null;
   const f = {
-    id: 'off:' + p.code, src: 'off', barcode: String(p.code), name, brand: String(p.brands || '').split(',')[0].trim(),
+    id: 'off:' + p.code, src: 'off', barcode: String(p.code), name, brand,
     n100: kcal100 != null ? { kcal: kcal100, p: num(n.proteins_100g), c: num(n.carbohydrates_100g), f: num(n.fat_100g) } : null,
     serving: null,
   };
@@ -801,17 +815,49 @@ function offToFood(p) {
     f.serving = { label: String(p.serving_size || `${sg} ${f.per}`).trim(), g: sg || undefined };
     if (kcalS != null) Object.assign(f.serving, { kcal: kcalS, p: num(n.proteins_serving), c: num(n.carbohydrates_serving), f: num(n.fat_serving) });
   }
+  // Restaurant items named "McDonald's, French Fries, Large" are entered as "100 g", but the numbers are for the whole item.
+  if (brand && sg === 100 && f.n100 && plain(name).startsWith(plain(brand) + ' ') && name[brand.length] === ',') {
+    f.serving = { label: '1 order', ...f.n100 };
+    f.n100 = null;
+    f.name = name.slice(brand.length + 1).trim() || name;
+  }
   return normalizeFood(f);
 }
-async function offSearch(q, signal) {
-  const url = `${OFF}/cgi/search.pl?search_terms=${encodeURIComponent(q)}&search_simple=1&action=process&json=1&page_size=25&fields=${OFF_FIELDS}`;
-  const r = await fetch(url, { signal });
-  if (!r.ok) throw new Error('HTTP ' + r.status);
-  const j = await r.json();
-  return (j.products || []).map(offToFood).filter(Boolean);
+// fetch that gives up after a few seconds instead of hanging
+async function fetchSoon(url, ms, signal) {
+  const c = new AbortController(), stop = () => c.abort(), t = setTimeout(stop, ms);
+  if (signal?.aborted) stop(); else signal?.addEventListener('abort', stop);
+  try { return await fetch(url, { signal: c.signal }); }
+  catch (e) { if (e.name === 'AbortError' && !signal?.aborted) throw new Error('Too slow'); throw e; }
+  finally { clearTimeout(t); signal?.removeEventListener('abort', stop); }
+}
+async function offSearch(text, signal) {
+  const q = encodeURIComponent(searchText(text));
+  if (!q) return [];
+  const now = `${OFF_SEARCH}?q=${q}&langs=en&page_size=40&fields=${OFF_FIELDS}`;
+  const old = `${OFF}/cgi/search.pl?search_terms=${q}&search_simple=1&action=process&json=1&page_size=25&fields=${OFF_FIELDS}`;
+  let err;
+  for (const url of [now, now, old]) {
+    try {
+      const r = await fetchSoon(url, 8000, signal);
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const j = await r.json(), seen = new Set();
+      return (j.hits || j.products || []).map(offToFood).filter(f => {
+        if (!f) return false;
+        const p = defaultPortion(f), k = plain(f.name + ' ' + f.brand) + r0(nutr(f, p.qty, p.unit).kcal); // the database has many doubles
+        return !seen.has(k) && seen.add(k);
+      }).slice(0, 25);
+    } catch (e) {
+      if (signal?.aborted) throw e;
+      err = e;
+    }
+  }
+  throw err;
 }
 async function offBarcode(code) {
-  const r = await fetch(`${OFF}/api/v2/product/${encodeURIComponent(code)}.json?fields=${OFF_FIELDS}`);
+  const url = `${OFF}/api/v2/product/${encodeURIComponent(code)}.json?fields=${OFF_FIELDS}`;
+  const go = () => fetchSoon(url, 10000).then(r => { if (r.status >= 500 || r.status === 429) throw new Error('HTTP ' + r.status); return r; });
+  const r = await go().catch(() => sleep(700).then(go)); // one more try before giving up
   if (r.status === 404) return null;
   if (!r.ok) throw new Error('HTTP ' + r.status);
   const j = await r.json();
@@ -1043,6 +1089,7 @@ function openDescribe(meal) {
 async function geminiEstimate({ image, text }, signal) {
   const prompt = `You are a nutrition estimator for a calorie-tracking app. ${image ? 'Look at the photo of food' : 'Read the description of food'} and list each distinct food or drink item.
 For each item estimate a realistic portion as eaten (use visual cues such as plate size and utensils, or the sizes in the description), the weight in grams, and the calories, protein, carbs and fat for that portion. Include cooking oils, butter and sauces that are visible or implied.
+If a restaurant or brand is named, use its published nutrition for that exact item and size (the standard size if none is given), as one item, and put the restaurant in the name.
 Use short, plain names (e.g. "Grilled chicken breast"). Portion is a human description such as "1 cup" or "2 slices".${text ? `\nUser's description: ${text}` : ''}`;
   const parts = [];
   if (image) parts.push({ inline_data: { mime_type: 'image/jpeg', data: image.split(',')[1] } });

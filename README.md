@@ -4,6 +4,7 @@ A simple calorie and macro tracker for iPhone, built as a web app you add to the
 
 - Scan barcodes; products are looked up in [Open Food Facts](https://openfoodfacts.org)
 - Search common foods, which works offline, or Open Food Facts
+- Chick-fil-A's menu is built in (`restaurants.js`), from its published nutrition page
 - Re-log recent and favorite foods in one tap, or copy yesterday's meal
 - Quick add calories or macros, and create custom foods
 - Daily calorie ring, protein/carb/fat bars and a 7-day chart

@@ -1,6 +1,6 @@
 /* Offline support: keep the app itself cached; food lookups and AI always go to the network. */
-const CACHE = 'plate-v6';
-const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'foods.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
+const CACHE = 'plate-v7';
+const SHELL = ['./', 'index.html', 'styles.css', 'app.js', 'foods.js', 'restaurants.js', 'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 const SCANNER = 'https://cdn.jsdelivr.net/npm/zxing-wasm@3.1.8/dist/'; // same address in app.js
 
 self.addEventListener('install', e => {
