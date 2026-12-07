@@ -6,7 +6,7 @@ const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const MEALS = ['Breakfast', 'Lunch', 'Dinner', 'Snacks'];
 const KEY = 'plate.v1';
 const OFF = 'https://world.openfoodfacts.org';
-const OFF_FIELDS = 'code,product_name,brands,nutriments,serving_size,serving_quantity';
+const OFF_FIELDS = 'code,product_name,brands,nutriments,nutrition_data_per,serving_size,serving_quantity,serving_quantity_unit,product_quantity_unit';
 const DEFAULT_MODEL = 'gemini-flash-lite-latest'; // Google's alias for the newest fast model
 const RETIRED_MODELS = ['gemini-2.5-flash'];
 const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.min.js';
@@ -14,6 +14,7 @@ const ZXING_URL = 'https://cdn.jsdelivr.net/npm/@zxing/library@0.21.3/umd/index.
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const r0 = n => Math.round(n || 0);
 const r1 = n => Math.round((n || 0) * 10) / 10;
+const r2 = n => Math.round((n || 0) * 100) / 100;
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 const num = v => { const n = parseFloat(String(v ?? '').replace(',', '.')); return isFinite(n) ? n : 0; };
 
@@ -34,7 +35,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
-const VERSION = 3; // shown in Settings; keep in step with CACHE in sw.js
+const VERSION = 4; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -61,50 +62,153 @@ const scale = (n, k) => ({ kcal: (n.kcal || 0) * k, p: (n.p || 0) * k, c: (n.c |
 const sum = list => list.reduce((a, e) => ({ kcal: a.kcal + (e.kcal || 0), p: a.p + (e.p || 0), c: a.c + (e.c || 0), f: a.f + (e.f || 0) }), { ...ZERO });
 const roundN = n => ({ kcal: r0(n.kcal), p: r1(n.p), c: r1(n.c), f: r1(n.f) });
 
-function normalizeFood(f) {
-  const s = f.serving;
-  if (s && s.g > 0) {
-    if (!f.n100 && s.kcal != null) f.n100 = scale(s, 100 / s.g);
-    if (f.n100 && s.kcal == null) Object.assign(s, scale(f.n100, s.g / 100));
+/* Units. A food's n100 is per 100 of its base unit, f.per: 'g' or 'ml'. serving.g is the serving size in that base unit.
+   Spoon and cup sizes are the rounded ones US nutrition labels use. */
+const UNITS = {
+  serving: { tab: 'Servings', step: 0.5, round: 0.25, chips: [0.5, 1, 1.5, 2] },
+  g: { tab: 'Grams', name: 'grams', short: 'g', g: 1, step: 10, round: 1, chips: [50, 100, 150, 200] },
+  oz: { tab: 'Ounces', name: 'ounces (weight)', short: 'oz', g: 28.35, step: 0.5, round: 0.25, chips: [1, 2, 4, 8] },
+  tbsp: { tab: 'Tbsp', name: 'tablespoons', short: 'tbsp', ml: 15, step: 0.5, round: 0.25, chips: [1, 2, 3, 4] },
+  tsp: { tab: 'Tsp', name: 'teaspoons', short: 'tsp', ml: 5, step: 0.5, round: 0.25, chips: [0.5, 1, 2, 3] },
+  cup: { tab: 'Cups', name: 'cups', short: 'cup', ml: 240, step: 0.25, round: 0.05, chips: [0.25, 0.5, 1, 2] },
+  floz: { tab: 'Fl oz', name: 'fluid ounces', short: 'fl oz', ml: 30, step: 1, round: 0.25, chips: [4, 8, 12, 16] },
+  ml: { tab: 'ml', name: 'milliliters', short: 'ml', ml: 1, step: 10, round: 1, chips: [100, 200, 250, 330] },
+};
+const GLYPH = { '¼': 0.25, '½': 0.5, '¾': 0.75, '⅓': 1 / 3, '⅔': 2 / 3, '⅛': 0.125 };
+const NUM = '(\\d+\\s+\\d+/\\d+|\\d+/\\d+|\\d*\\s?[¼½¾⅓⅔⅛]|\\d+(?:[.,]\\d+)?)\\s*';
+const LABEL_RE = Object.entries({ g: 'g|gr|grams?', ml: 'ml|milliliters?|millilitres?', floz: 'fl\\.?\\s*oz|fluid ounces?', tbsp: 'tbsps?|tbs|tablespoons?', tsp: 'tsps?|teaspoons?', cup: 'cups?', oz: 'oz|ounces?' })
+  .map(([u, re]) => [u, new RegExp(NUM + '(?:' + re + ')(?![a-z])', 'i')]);
+function parseQty(t) {
+  t = t.trim();
+  const gl = t.match(/^(\d*)\s?([¼½¾⅓⅔⅛])$/); if (gl) return num(gl[1]) + GLYPH[gl[2]];
+  const fr = t.match(/^(?:(\d+)\s+)?(\d+)\/(\d+)$/); if (fr) return num(fr[1]) + (+fr[3] ? fr[2] / fr[3] : 0);
+  return num(t);
+}
+// "2 Tbsp (30 ml)" -> { ml: 30 }, "1/4 cup (30 g)" -> { g: 30, ml: 60 }
+function labelAmount(label) {
+  const out = {};
+  for (const [u, re] of LABEL_RE) {
+    const m = String(label || '').match(re), q = m ? parseQty(m[1]) : 0;
+    if (!(q > 0)) continue;
+    if (UNITS[u].g) out.g ??= q * UNITS[u].g; else { out.ml ??= q * UNITS[u].ml; if (u === 'cup') out.cup = true; }
   }
+  return out;
+}
+function cupRow(f) {
+  // "Zero sugar" is not sugar, and "in olive oil" or "with honey" is not the food itself.
+  const n = String(f.name || '').toLowerCase().replace(/\b(zero|no|less|low|reduced) (added )?sugars?( added)?\b|\bsugar[- ]free\b/g, '').trim();
+  const main = n.replace(/\s(in|with|w\/)\s.*$/, '').trim() || n;
+  return CUP_GRAMS.find(r => r[0].test(main));
+}
+function cupInfo(f) {
+  const hit = cupRow(f);
+  return hit && hit[1] ? { d: hit[1] / 240, spoon: !!hit[2], kcal: hit[3] } : null;
+}
+// Grams per ml, and whether that is only a guess.
+function density(f) {
+  const s = f.serving, t = cupInfo(f);
+  if (s?.g > 0 && f.per !== 'ml') {
+    const a = labelAmount(s.label), d = a.ml ? s.g / a.ml : 0;
+    // "1 cup" of yogurt or soup usually means the container, so use the table for those.
+    const tub = a.cup && /yog|skyr|pudding|applesauce|fruit|soup|noodle/i.test(f.name);
+    if (d > 0.04 && d < 2 && !tub) return { d };
+  }
+  return t ? { d: t.d } : { d: f.per === 'ml' ? 1 : 0.6, rough: true };
+}
+function normalizeFood(f) {
+  const s = f.serving, a = s ? labelAmount(s.label) : {}, t = cupInfo(f);
+  if (s && !(s.g > 0)) {
+    // No serving weight: read it from the label text if possible.
+    if (!f.n100) { if (a.g) { s.g = a.g; f.per = 'g'; } else if (a.ml) { s.g = a.ml; f.per = 'ml'; } }
+    else if (f.per === 'ml') s.g = a.ml;
+    else s.g = a.g || (a.ml && t ? a.ml * t.d : undefined);
+  }
+  f.per ||= s?.g > 0 && !a.g && a.ml && Math.abs(s.g - a.ml) < 1 ? 'ml' : 'g';
+  if (s && s.g > 0 && !f.n100 && s.kcal != null) f.n100 = scale(s, 100 / s.g);
+  if (t?.kcal && f.n100) {
+    // Syrup and honey: the calories show whether the listing is really per 100 g or per 100 ml.
+    const k = f.n100.kcal, byMl = t.kcal * t.d;
+    const real = k > t.kcal * 0.85 && k < byMl * 1.2 ? (Math.abs(k - t.kcal) < Math.abs(k - byMl) ? 'g' : 'ml') : f.per;
+    if (real !== f.per) {
+      if (s?.g > 0) { s.g = real === 'g' ? s.g * t.d : s.g / t.d; Object.assign(s, scale(f.n100, s.g / 100)); }
+      f.per = real;
+    }
+  }
+  if (s && s.g > 0 && f.n100 && s.kcal == null) Object.assign(s, scale(f.n100, s.g / 100));
   if (s && s.kcal == null && !(s.g > 0)) f.serving = null;
   if (!f.serving && !f.n100) f.n100 = { ...ZERO };
   return f;
 }
-const unitsOf = f => [...(f.serving ? ['serving'] : []), ...(f.n100 ? ['g'] : [])];
+function unitsOf(f) {
+  const u = f.serving ? ['serving'] : [];
+  if (!f.n100) return u;
+  u.push('g', 'oz');
+  // Things you count or slice (a bagel, a steak) get no spoons or cups, unless their own label uses them.
+  const { d, rough } = density(f);
+  if (f.per !== 'ml' && rough && (cupRow(f)?.[1] === 0 || String(f.id).startsWith('c:'))) return u;
+  u.push('tbsp', 'tsp', 'cup');
+  if (f.per === 'ml' || d > 0.85) u.push('floz', 'ml');
+  return u;
+}
+// Amount in the food's base unit (g or ml); null if the serving has no known size.
+function toBase(f, qty, unit) {
+  const u = UNITS[unit];
+  if (unit === 'serving' || !u) return f.serving?.g > 0 ? qty * f.serving.g : null;
+  if (f.per === 'ml') return u.ml ? qty * u.ml : qty * u.g / density(f).d;
+  return u.g ? qty * u.g : qty * u.ml * density(f).d;
+}
+function convert(f, qty, from, to) {
+  const base = toBase(f, qty, from), one = toBase(f, 1, to), { round, chips } = UNITS[to];
+  if (!(base > 0) || !(one > 0)) return to === 'g' || to === 'ml' ? 100 : 1;
+  const q = base / one;
+  return r2(Math.max(round, Math.round(q / round) * round)) || chips[0];
+}
 function nutr(f, qty, unit) {
-  if (unit === 'g' && f.n100) return scale(f.n100, qty / 100);
+  if (f.n100 && unit !== 'serving') return scale(f.n100, toBase(f, qty, unit) / 100);
   if (f.serving) return scale(f.serving, qty);
   return scale(f.n100, qty / 100);
 }
 function defaultPortion(f) {
   const u = unitsOf(f);
   if (f.lastUnit && u.includes(f.lastUnit) && f.lastQty > 0) return { qty: f.lastQty, unit: f.lastUnit };
-  return u[0] === 'serving' ? { qty: 1, unit: 'serving' } : { qty: 100, unit: 'g' };
+  if (u[0] === 'serving') return { qty: 1, unit: 'serving' };
+  if (cupInfo(f)?.spoon) return { qty: 1, unit: 'tbsp' };
+  return f.per === 'ml' ? { qty: 1, unit: 'cup' } : { qty: 100, unit: 'g' };
 }
 const FRAC = { 0.25: '¼', 0.5: '½', 0.75: '¾', 1.25: '1¼', 1.5: '1½', 1.75: '1¾', 2.5: '2½' };
-const fmtQty = q => FRAC[q] || String(r1(q));
+const fmtQty = q => FRAC[q] || String(r2(q));
 function portionText(qty, unit, label) {
-  if (unit === 'g') return `${r0(qty)} g`;
+  if (unit === 'g' || unit === 'ml') return `${r0(qty)} ${unit}`;
+  if (unit !== 'serving' && UNITS[unit]) return `${fmtQty(qty)} ${UNITS[unit].short}${unit === 'cup' && qty > 1 ? 's' : ''}`;
   label = label || 'serving';
   return qty === 1 ? label : `${fmtQty(qty)} × ${label}`;
 }
 function servingLabel(f) {
   const s = f.serving; if (!s) return '';
-  return s.g && !/\d\s*g\b/i.test(s.label) ? `${s.label} (${r0(s.g)} g)` : s.label;
+  const u = f.per === 'ml' ? 'ml' : 'g';
+  return s.g && !/\d\s*(g|ml)\b/i.test(s.label) ? `${s.label} (${r0(s.g)} ${u})` : s.label;
 }
+// "tablespoons (about 40 g)"
+function unitHint(f, qty, unit) {
+  if (unit === 'serving') return f.serving ? servingLabel(f) : 'servings';
+  const u = UNITS[unit], { d, rough } = density(f);
+  if (!u.ml) return u.name;
+  const g = r0(qty * u.ml * d);
+  return rough ? u.name : `${u.name} (about ${g} g)`;
+}
+const isRough = (f, unit) => unit !== 'serving' && !!density(f).rough && (f.per === 'ml' ? !!UNITS[unit].g : !!UNITS[unit].ml);
 
 /* ---------- library and logging ---------- */
 function remember(f, qty, unit) {
   const lib = S.foods[f.id] || (S.foods[f.id] = { ...f });
-  Object.assign(lib, { name: f.name, brand: f.brand, barcode: f.barcode, serving: f.serving, n100: f.n100, src: f.src });
+  Object.assign(lib, { name: f.name, brand: f.brand, barcode: f.barcode, serving: f.serving, n100: f.n100, per: f.per, src: f.src });
   lib.lastQty = qty; lib.lastUnit = unit; lib.lastUsed = Date.now(); lib.uses = (lib.uses || 0) + 1;
   return lib;
 }
 function makeEntry(f, qty, unit, meal) {
   return {
     id: uid(), foodId: f.id, name: f.name, brand: f.brand || '', qty, unit,
-    label: unit === 'g' ? 'g' : (f.serving?.label || 'serving'), ...roundN(nutr(f, qty, unit)), meal, t: Date.now(),
+    label: unit === 'serving' ? (f.serving?.label || 'serving') : UNITS[unit].short, ...roundN(nutr(f, qty, unit)), meal, t: Date.now(),
   };
 }
 function logFood(f, qty, unit, meal, { silent = false, keep = true } = {}) {
@@ -131,7 +235,7 @@ function foodForEntry(e) {
   const n = scale(e, per);
   return e.unit === 'g'
     ? { id: e.foodId || 'u:' + uid(), name: e.name, brand: e.brand, n100: n, serving: null }
-    : { id: e.foodId || 'u:' + uid(), name: e.name, brand: e.brand, n100: null, serving: { label: e.label, ...n } };
+    : { id: e.foodId || 'u:' + uid(), name: e.name, brand: e.brand, n100: null, serving: { label: e.unit === 'serving' ? e.label : '1 ' + e.label, ...n } };
 }
 let persistAsked = false;
 function askPersist() { if (!persistAsked && navigator.storage?.persist) { persistAsked = true; navigator.storage.persist().catch(() => {}); } }
@@ -401,7 +505,7 @@ function openAdd(meal = guessMeal()) {
 
   function row(f, i) {
     const p = defaultPortion(f), n = nutr(f, p.qty, p.unit);
-    const lbl = p.unit === 'g' ? `${r0(p.qty)} g` : portionText(p.qty, p.unit, servingLabel(f));
+    const lbl = portionText(p.qty, p.unit, servingLabel(f));
     return `<div class="food-row" data-i="${i}">
       <div class="grow"><div class="name">${f.fav ? `<span class="fav">${I.star}</span>` : ''}${esc(f.name)}</div>
       <div class="sub">${f.brand ? esc(f.brand) + ' · ' : ''}${esc(lbl)} · <b>${r0(n.kcal)} kcal</b></div></div>
@@ -496,7 +600,7 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
   const f = normalizeFood(JSON.parse(JSON.stringify(food)));
   let { qty, unit } = entry ? { qty: entry.qty, unit: entry.unit } : defaultPortion(f);
   const us = unitsOf(f);
-  if (!us.includes(unit)) { unit = us[0]; qty = unit === 'g' ? 100 : 1; }
+  if (!us.includes(unit)) { unit = us[0]; if (!entry) qty = unit === 'g' ? 100 : 1; }
   let m = entry ? entry.meal : meal;
   const lib = () => S.foods[f.id];
   const sh = sheet(`
@@ -505,13 +609,14 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
     <div class="sh-body">
       <div class="pname">${esc(f.name)}</div>
       ${f.brand ? `<div class="muted">${esc(f.brand)}</div>` : ''}
-      ${us.length > 1 ? `<div class="seg">${us.map(u => `<button type="button" data-unit="${u}">${u === 'g' ? 'Grams' : 'Servings'}</button>`).join('')}</div>` : ''}
+      ${us.length > 1 ? `<div class="seg units">${us.map(u => `<button type="button" data-unit="${u}">${UNITS[u].tab}</button>`).join('')}</div>` : ''}
       <div class="qty">
         <button type="button" class="step" data-step="-1">−</button>
         <input type="number" inputmode="decimal" step="any" class="qty-in">
         <button type="button" class="step" data-step="1">+</button>
       </div>
       <div class="unit-lbl muted center"></div>
+      <p class="note rough" hidden></p>
       <div class="chips qchips center"></div>
       <div class="totals"></div>
       ${mealChips(m)}
@@ -522,11 +627,16 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
   const qin = $('.qty-in', sh);
   function updBtn() { if (!entry) $('[data-save]', sh).textContent = `Add to ${m}`; }
   function draw(setInput = true) {
-    if (setInput) qin.value = unit === 'g' ? r0(qty) : r1(qty);
+    if (setInput) qin.value = unit === 'g' || unit === 'ml' ? r0(qty) : r2(qty);
     $$('[data-unit]', sh).forEach(b => b.classList.toggle('on', b.dataset.unit === unit));
-    $('.unit-lbl', sh).textContent = unit === 'g' ? 'grams' : (f.serving ? servingLabel(f) : 'servings');
-    const chips = unit === 'g' ? [50, 100, 150, 200] : [0.5, 1, 1.5, 2];
-    $('.qchips', sh).innerHTML = chips.map(c => `<button type="button" class="chip ${c === qty ? 'on' : ''}" data-q="${c}">${unit === 'g' ? c + ' g' : fmtQty(c)}</button>`).join('');
+    $('.unit-lbl', sh).textContent = unitHint(f, qty, unit);
+    const rough = $('.rough', sh);
+    rough.hidden = !isRough(f, unit);
+    if (!rough.hidden) rough.textContent = f.per === 'ml'
+      ? "Rough guess: this food's label is by volume, so its weight is assumed to be like water. Cups or ml are exact."
+      : `Rough guess: I don't know how much a ${unit === 'ml' ? 'milliliter' : UNITS[unit].name.replace(/s$/, '')} of this weighs, so I'm using about ${r1(toBase(f, 1, unit))} g. Grams or ounces are exact.`;
+    const chips = UNITS[unit].chips;
+    $('.qchips', sh).innerHTML = chips.map(c => `<button type="button" class="chip ${c === qty ? 'on' : ''}" data-q="${c}">${unit === 'g' || unit === 'ml' ? `${c} ${unit}` : fmtQty(c)}</button>`).join('');
     const n = nutr(f, qty, unit);
     $('.totals', sh).innerHTML = `<div class="tk"><b>${r0(n.kcal)}</b> kcal</div>
       <div class="tm"><span class="m-p">Protein <b>${r1(n.p)} g</b></span><span class="m-c">Carbs <b>${r1(n.c)} g</b></span><span class="m-f">Fat <b>${r1(n.f)} g</b></span></div>`;
@@ -536,12 +646,11 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
     const u = t.closest('[data-unit]');
     if (u && u.dataset.unit !== unit) {
       // convert the amount so the portion stays the same size
-      const sg = f.serving?.g;
-      if (u.dataset.unit === 'g') qty = sg ? qty * sg : 100; else qty = sg ? Math.max(0.25, Math.round(qty / sg * 4) / 4) : 1;
+      qty = convert(f, qty, unit, u.dataset.unit);
       unit = u.dataset.unit; draw(); return;
     }
     const st = t.closest('[data-step]');
-    if (st) { const d = unit === 'g' ? 10 : 0.5; qty = Math.max(0, r1(qty + d * +st.dataset.step)); draw(); return; }
+    if (st) { qty = Math.max(0, r2(qty + UNITS[unit].step * +st.dataset.step)); draw(); return; }
     const q = t.closest('[data-q]');
     if (q) { qty = +q.dataset.q; draw(); return; }
     if (t.closest('[data-star]')) {
@@ -651,8 +760,13 @@ function offToFood(p) {
     n100: kcal100 != null ? { kcal: kcal100, p: num(n.proteins_100g), c: num(n.carbohydrates_100g), f: num(n.fat_100g) } : null,
     serving: null,
   };
+  // Per-serving values follow the serving's own unit, so that wins; then the listing's basis, then how the pack is sold.
+  const su = String(p.serving_quantity_unit || '').toLowerCase();
+  f.per = sg && (su === 'ml' || su === 'g') ? su
+    : sg && p.serving_size ? (a => (!a.g && a.ml ? 'ml' : 'g'))(labelAmount(p.serving_size))
+    : p.nutrition_data_per === '100ml' || p.product_quantity_unit === 'ml' ? 'ml' : 'g';
   if (p.serving_size || sg) {
-    f.serving = { label: String(p.serving_size || `${sg} g`).trim(), g: sg || undefined };
+    f.serving = { label: String(p.serving_size || `${sg} ${f.per}`).trim(), g: sg || undefined };
     if (kcalS != null) Object.assign(f.serving, { kcal: kcalS, p: num(n.proteins_serving), c: num(n.carbohydrates_serving), f: num(n.fat_serving) });
   }
   return normalizeFood(f);
@@ -965,6 +1079,7 @@ function importData() {
       if (!confirm(`Replace the data on this phone with this backup (${n} days logged)?`)) return;
       const key = S.settings.geminiKey;
       S = { ...defaultState(), ...d, goals: { ...defaultState().goals, ...d.goals }, settings: { ...defaultState().settings, ...d.settings, geminiKey: d.settings?.geminiKey || key } };
+      Object.values(S.foods).forEach(normalizeFood);
       save(); render(); toast('Backup restored');
     } catch { toast("That file isn't a Plate backup"); }
   };
@@ -979,5 +1094,6 @@ document.addEventListener('visibilitychange', () => {
   const t = todayKey();
   if (t !== lastToday) { if (day === lastToday) day = t; lastToday = t; render(); }
 });
+Object.values(S.foods).forEach(normalizeFood); // foods saved by older versions have no base unit yet
 render();
 if ('serviceWorker' in navigator && location.protocol !== 'file:') navigator.serviceWorker.register('sw.js').catch(() => {});

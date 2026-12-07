@@ -140,6 +140,9 @@ input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 
 .seg { display: flex; background: var(--soft); border-radius: 10px; padding: 3px; margin: 14px 0 4px; }
 .seg button { flex: 1; padding: 8px; border-radius: 8px; font-weight: 600; color: var(--muted); }
 .seg button.on { background: var(--card); color: var(--ink); box-shadow: var(--shadow); }
+.seg.units { display: grid; grid-template-columns: repeat(4, 1fr); gap: 2px; }
+.seg.units button { padding: 9px 2px; font-size: 15px; }
+.note.rough { margin: 8px 0 0; }
 .qty { display: flex; align-items: center; justify-content: center; gap: 14px; margin-top: 14px; }
 .qty-in { width: 130px; text-align: center; font-size: 34px; font-weight: 700; border: 0; background: transparent; padding: 4px; }
 .step { width: 52px; height: 52px; border-radius: 50%; background: var(--soft); font-size: 28px; font-weight: 500; line-height: 1; }
