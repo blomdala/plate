@@ -34,6 +34,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
+const VERSION = 3; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -318,17 +319,18 @@ function viewSettings() {
     </div>
     <button class="link danger" data-act="erase">Erase all data</button>
   </section>
-  <p class="muted center small">Food data: Open Food Facts (openfoodfacts.org). Calorie values are estimates.</p>`;
+  <p class="muted center small">Food data: Open Food Facts (openfoodfacts.org). Calorie values are estimates.<br>Version ${VERSION}</p>`;
 }
 
 function bindSettings() {
   $$('[data-goal]').forEach(inp => inp.addEventListener('change', () => {
     S.goals[inp.dataset.goal] = Math.max(0, num(inp.value)); save(); render();
   }));
-  $$('[data-set]').forEach(inp => inp.addEventListener('change', () => {
-    S.settings[inp.dataset.set] = inp.value.trim(); save();
-    toast('Saved');
-  }));
+  $$('[data-set]').forEach(inp => {
+    // Save on every input: iOS may not send "change" if you tap another tab straight after pasting.
+    inp.addEventListener('input', () => { S.settings[inp.dataset.set] = inp.value.trim(); save(); });
+    inp.addEventListener('change', () => toast('Saved'));
+  });
   $$('[data-preset]').forEach(b => b.addEventListener('click', () => {
     const [p, c, f] = b.dataset.preset.split(',').map(Number), k = S.goals.kcal;
     Object.assign(S.goals, { p: r0(k * p / 100 / 4), c: r0(k * c / 100 / 4), f: r0(k * f / 100 / 9) });
@@ -385,7 +387,7 @@ function openAdd(meal = guessMeal()) {
       ${mealChips(m)}
       <div class="actions">
         <button class="act" data-a="scan">${I.scan}<span>Scan</span></button>
-        <button class="act" data-a="photo">${I.camera}<span>Photo</span></button>
+        <label class="act act-photo">${I.camera}<span>Photo</span><input type="file" accept="image/*" data-photo aria-label="Photo of your food"></label>
         <button class="act" data-a="describe">${I.chat}<span>Describe</span></button>
         <button class="act" data-a="quick">${I.bolt}<span>Quick add</span></button>
       </div>
@@ -475,8 +477,15 @@ function openAdd(meal = guessMeal()) {
     const a = e.target.closest('[data-a]')?.dataset.a;
     if (a === 'scan') openScanner(m);
     else if (a === 'quick') openQuick(m);
-    else if (a === 'photo') { if (needKey()) pickPhoto(m); }
     else if (a === 'describe') { if (needKey()) openDescribe(m); }
+  });
+  // A real file input that stays on the page. iOS can drop a detached one while the camera is open, and the photo is lost.
+  const photo = $('[data-photo]', sh);
+  photo.addEventListener('click', e => { if (!S.settings.geminiKey) { e.preventDefault(); needKey(); } });
+  photo.addEventListener('change', () => {
+    const file = photo.files?.[0]; if (!file) return;
+    openAiReview(m, { file });
+    photo.value = ''; // so picking the same photo again still counts as a change
   });
   draw();
   return sh;
@@ -772,20 +781,13 @@ function needKey() {
   $('[data-go]', sh).addEventListener('click', () => { while (stack.length) closeSheet(stack[stack.length - 1]); tab = 'settings'; render(); });
   return false;
 }
-function pickPhoto(meal) {
-  const inp = document.createElement('input');
-  inp.type = 'file'; inp.accept = 'image/*';
-  inp.onchange = async () => {
-    const file = inp.files?.[0]; if (!file) return;
-    try { const img = await shrinkImage(file); openAiReview(meal, { image: img }); }
-    catch { toast('Could not read that photo'); }
-  };
-  inp.click();
-}
 function shrinkImage(file, max = 1024) {
   return new Promise((res, rej) => {
     const url = URL.createObjectURL(file), im = new Image();
+    const bad = () => { URL.revokeObjectURL(url); rej(new Error('Could not read that photo. Try another one.')); };
+    const timer = setTimeout(bad, 20000);
     im.onload = () => {
+      clearTimeout(timer);
       const k = Math.min(1, max / Math.max(im.width, im.height));
       const c = document.createElement('canvas');
       c.width = Math.round(im.width * k); c.height = Math.round(im.height * k);
@@ -793,7 +795,7 @@ function shrinkImage(file, max = 1024) {
       URL.revokeObjectURL(url);
       res(c.toDataURL('image/jpeg', 0.82));
     };
-    im.onerror = () => { URL.revokeObjectURL(url); rej(new Error('bad image')); };
+    im.onerror = () => { clearTimeout(timer); bad(); };
     im.src = url;
   });
 }
@@ -814,7 +816,7 @@ function openDescribe(meal) {
     openAiReview(meal, { text: t });
   });
 }
-async function geminiEstimate({ image, text }) {
+async function geminiEstimate({ image, text }, signal) {
   const prompt = `You are a nutrition estimator for a calorie-tracking app. ${image ? 'Look at the photo of food' : 'Read the description of food'} and list each distinct food or drink item.
 For each item estimate a realistic portion as eaten (use visual cues such as plate size and utensils, or the sizes in the description), the weight in grams, and the calories, protein, carbs and fat for that portion. Include cooking oils, butter and sauces that are visible or implied.
 Use short, plain names (e.g. "Grilled chicken breast"). Portion is a human description such as "1 cup" or "2 slices".${text ? `\nUser's description: ${text}` : ''}`;
@@ -828,7 +830,7 @@ Use short, plain names (e.g. "Grilled chicken breast"). Portion is a human descr
   };
   let model = (S.settings.model || DEFAULT_MODEL).trim();
   const call = m => fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(m)}:generateContent`, {
-    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.geminiKey.trim() }, body: JSON.stringify(body),
+    method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': S.settings.geminiKey.trim() }, body: JSON.stringify(body), signal,
   });
   let r = await call(model);
   if (r.status === 404 && model !== DEFAULT_MODEL) {
@@ -849,18 +851,18 @@ Use short, plain names (e.g. "Grilled chicken breast"). Portion is a human descr
   return (out.items || []).filter(i => i && i.name && i.kcal >= 0);
 }
 function openAiReview(meal, input) {
-  let m = meal, items = [];
+  let m = meal, items = [], ctrl, image;
   const sh = sheet(`
     <header class="sh-head"><button class="link" data-x>Cancel</button><h2>Check the estimate</h2><span></span></header>
     <div class="sh-body">
-      ${input.image ? `<img class="ai-photo" src="${input.image}" alt="">` : `<p class="muted">"${esc(input.text)}"</p>`}
-      <div class="ai-list"><div class="spinner"></div><p class="muted center">Estimating…</p></div>
+      ${input.file ? '<img class="ai-photo" alt="" hidden>' : `<p class="muted">"${esc(input.text)}"</p>`}
+      <div class="ai-list"></div>
       <div class="ai-foot" hidden>
         ${mealChips(m)}
         <button class="btn big" data-addall>Add</button>
         <p class="muted small center">AI estimates can be off by 20% or more. Adjust the portions if needed.</p>
       </div>
-    </div>`);
+    </div>`, { onClose: () => ctrl?.abort() });
   bindMealChips(sh, () => m, v => { m = v; drawFoot(); });
   const listEl = $('.ai-list', sh), foot = $('.ai-foot', sh);
   const MULTS = [0.5, 0.75, 1, 1.5, 2];
@@ -909,12 +911,33 @@ function openAiReview(meal, input) {
       const s = new Set(ids); S.days[k] = (S.days[k] || []).filter(e => !s.has(e.id)); save(); render();
     });
   });
-  geminiEstimate(input).then(list => {
-    items = list.map(i => ({ ...i, on: true, mult: 1 }));
-    draw();
-  }).catch(err => {
-    listEl.innerHTML = `<p class="note">${esc(err.message || 'Estimate failed.')}</p>`;
-  });
+  const busy = msg => { listEl.innerHTML = `<div class="spinner"></div><p class="muted center">${msg}</p>`; };
+  async function run() {
+    let timedOut = false, timer;
+    try {
+      if (input.file && !image) {
+        busy('Preparing photo…');
+        image = await shrinkImage(input.file);
+        const im = $('.ai-photo', sh); im.src = image; im.hidden = false;
+      }
+      if (sh._closed) return;
+      busy('Estimating… this can take up to 30 seconds.');
+      ctrl = new AbortController();
+      timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, 60000);
+      const list = await geminiEstimate({ image, text: input.text }, ctrl.signal);
+      items = list.map(i => ({ ...i, on: true, mult: 1 }));
+      draw();
+    } catch (err) {
+      if (sh._closed) return;
+      const msg = timedOut ? 'The AI took too long to answer.'
+        : err instanceof TypeError ? 'Could not reach the AI. Check your internet connection.'
+        : err instanceof SyntaxError ? 'The AI gave an unreadable answer.'
+        : err.message || 'Estimate failed.';
+      listEl.innerHTML = `<p class="note">${esc(msg)}</p><button type="button" class="btn big" data-retry>Try again</button>`;
+      $('[data-retry]', listEl).addEventListener('click', run);
+    } finally { clearTimeout(timer); }
+  }
+  run();
 }
 
 /* ---------- backup ---------- */
@@ -931,7 +954,8 @@ async function exportData() {
 }
 function importData() {
   const inp = document.createElement('input');
-  inp.type = 'file'; inp.accept = 'application/json,.json';
+  inp.type = 'file'; inp.accept = 'application/json,.json'; inp.className = 'offscreen';
+  document.body.appendChild(inp); // iOS can drop a detached file input
   inp.onchange = async () => {
     try {
       const j = JSON.parse(await inp.files[0].text());
