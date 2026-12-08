@@ -36,7 +36,7 @@ function guessMeal() {
 }
 
 /* ---------- state ---------- */
-const VERSION = 7; // shown in Settings; keep in step with CACHE in sw.js
+const VERSION = 8; // shown in Settings; keep in step with CACHE in sw.js
 function defaultState() {
   return { goals: { kcal: 2200, p: 165, c: 220, f: 73 }, days: {}, foods: {}, settings: { geminiKey: '', model: DEFAULT_MODEL, hideInstall: false } };
 }
@@ -126,7 +126,7 @@ function normalizeFood(f) {
   }
   f.per ||= s?.g > 0 && !a.g && a.ml && Math.abs(s.g - a.ml) < 1 ? 'ml' : 'g';
   if (s && s.g > 0 && !f.n100 && s.kcal != null) f.n100 = scale(s, 100 / s.g);
-  if (t?.kcal && f.n100 && f.src === 'off') {
+  if (t?.kcal && f.n100 && f.src === 'off' && !f.fixed) {
     // Syrup and honey from the database: the calories show whether the listing is really per 100 g or per 100 ml.
     const k = f.n100.kcal, byMl = t.kcal * t.d;
     const real = k > t.kcal * 0.85 && k < byMl * 1.2 ? (Math.abs(k - t.kcal) < Math.abs(k - byMl) ? 'g' : 'ml') : f.per;
@@ -140,6 +140,24 @@ function normalizeFood(f) {
   if (!f.serving && !f.n100) f.n100 = { ...ZERO };
   return f;
 }
+/* Database listings often leave a macro blank. f.miss lists the blank ones; foods saved before version 8 don't have it,
+   so there a 0 counts as blank. Either way it only matters if the calories say something is missing.
+   Returns null, or { keys, left: calories per serving (or per 100) that the known macros don't explain }. */
+const MACRO = { p: 'protein', c: 'carbs', f: 'fat' }, PER_G = { p: 4, c: 4, f: 9 };
+const ALCOHOL = /\b(beer|ale|lager|ipa|stout|pilsner|porter|cider|seltzer|wine|prosecco|champagne|vodka|gin|rum|tequila|mezcal|whiske?y|bourbon|brandy|liqueur|sake|margarita|cocktail)\b/i;
+function gaps(f) {
+  if (f?.src !== 'off' || f.fixed) return null;
+  const n = f.serving?.kcal != null ? f.serving : f.n100;
+  if (!n || !(n.kcal > 0)) return null;
+  const keys = (f.miss || ['p', 'c', 'f']).filter(k => !n[k]);
+  const left = n.kcal - 4 * (n.p || 0) - 4 * (n.c || 0) - 9 * (n.f || 0);
+  if (!keys.length || left < 10 || left < n.kcal * (f.miss ? 0.1 : 0.25)) return null;
+  const drink = ALCOHOL.test(f.name); // alcohol has calories of its own, so they say nothing about the macros
+  return drink && !f.miss ? null : { keys, left, drink };
+}
+const listOf = keys => keys.map(k => MACRO[k]).join(' and ').replace(/ and (?=.* and )/, ', ');
+const cap = s => s[0].toUpperCase() + s.slice(1);
+const gapTag = f => { const g = gaps(f); return g ? `<span class="warn">${cap(listOf(g.keys))} missing</span>` : ''; };
 function unitsOf(f) {
   const u = f.serving ? ['serving'] : [];
   if (!f.n100) return u;
@@ -203,7 +221,7 @@ const isRough = (f, unit) => unit !== 'serving' && !!density(f).rough && (f.per 
 /* ---------- library and logging ---------- */
 function remember(f, qty, unit) {
   const lib = S.foods[f.id] || (S.foods[f.id] = { ...f });
-  Object.assign(lib, { name: f.name, brand: f.brand, barcode: f.barcode, serving: f.serving, n100: f.n100, per: f.per, src: f.src });
+  Object.assign(lib, { name: f.name, brand: f.brand, barcode: f.barcode, serving: f.serving, n100: f.n100, per: f.per, src: f.src, miss: f.miss, fixed: f.fixed });
   lib.lastQty = qty; lib.lastUnit = unit; lib.lastUsed = Date.now(); lib.uses = (lib.uses || 0) + 1;
   return lib;
 }
@@ -328,7 +346,7 @@ function viewToday() {
       <div class="meal-head"><h3>${m}</h3><span class="mk">${items.length ? r0(mt.kcal) + ' kcal' : ''}</span>
         <button class="icon-btn" data-act="add" data-meal="${m}" aria-label="Add to ${m}">${I.plus}</button></div>
       ${items.map(e => `<button class="entry" data-act="edit" data-id="${e.id}">
-          <span class="grow"><span class="name">${esc(e.name)}</span><span class="sub">${esc(portionText(e.qty, e.unit, e.label))} · P ${r0(e.p)} C ${r0(e.c)} F ${r0(e.f)}</span></span>
+          <span class="grow"><span class="name">${esc(e.name)}</span><span class="sub">${esc(portionText(e.qty, e.unit, e.label))} · P ${r0(e.p)} C ${r0(e.c)} F ${r0(e.f)}</span>${gapTag(S.foods[e.foodId])}</span>
           <span class="kc">${r0(e.kcal)}</span></button>`).join('')}
       ${!items.length && yItems.length ? `<button class="copy" data-act="copy" data-meal="${m}">${I.copy} Same as yesterday (${yItems.length} item${yItems.length > 1 ? 's' : ''}, ${r0(sum(yItems).kcal)} kcal)</button>` : ''}
       ${!items.length && !yItems.length ? `<button class="empty" data-act="add" data-meal="${m}">Tap to add</button>` : ''}
@@ -514,7 +532,7 @@ function openAdd(meal = guessMeal()) {
     const lbl = portionText(p.qty, p.unit, servingLabel(f));
     return `<div class="food-row" data-i="${i}">
       <div class="grow"><div class="name">${f.fav ? `<span class="fav">${I.star}</span>` : ''}${esc(f.name)}</div>
-      <div class="sub">${f.brand ? esc(f.brand) + ' · ' : ''}${esc(lbl)} · <b>${r0(n.kcal)} kcal</b></div></div>
+      <div class="sub">${f.brand ? esc(f.brand) + ' · ' : ''}${esc(lbl)} · <b>${r0(n.kcal)} kcal</b></div>${gapTag(f)}</div>
       <button class="plus" data-plus="${i}" aria-label="Add ${esc(f.name)}">${I.plus}</button></div>`;
   }
   function draw() {
@@ -543,7 +561,7 @@ function openAdd(meal = guessMeal()) {
       const eatOut = RESTAURANTS.filter(f => !ids.has(f.id) && hit(f)), few = eatOut.length > 25 && allFor !== q;
       push('Restaurants', (few ? eatOut.slice(0, 20) : eatOut).map(f => normalizeFood(JSON.parse(JSON.stringify(f)))));
       if (few) html += `<button class="link pad" data-all>Show all ${eatOut.length} menu items</button>`;
-      if (onlineFor === q && online) push('Open Food Facts', online.filter(f => !ids.has(f.id) && !(f.serving?.label === '1 order' && RESTAURANTS.some(r => plain(r.brand) === plain(f.brand))))); // the built-in menu is newer
+      if (onlineFor === q && online) push('Open Food Facts', online.map(f => (S.foods[f.id]?.fixed ? S.foods[f.id] : f)).filter(f => !ids.has(f.id) && !(f.serving?.label === '1 order' && RESTAURANTS.some(r => plain(r.brand) === plain(f.brand))))); // the built-in menu is newer
       else if (q.length >= 3 && onlineFor !== q) html += `<p class="muted pad">Searching Open Food Facts…</p>`;
       if (onlineFor === q && onlineErr) html += `<p class="muted pad">${esc(onlineErr)} <button class="link" data-retry>Try again</button></p>`;
       if (onlineFor === q && online && !online.length && !onlineErr && !mine.length && !basics.length && !eatOut.length) html += `<p class="muted pad">No matches.</p>`;
@@ -579,6 +597,7 @@ function openAdd(meal = guessMeal()) {
     const plus = e.target.closest('[data-plus]');
     if (plus) {
       const f = shown[+plus.dataset.plus], p = defaultPortion(f);
+      if (gaps(f)) { openPortion(f, { meal: m }); return; } // show what's missing before it goes in the log
       logFood(f, p.qty, p.unit, m);
       plus.classList.add('done'); setTimeout(() => plus.classList.remove('done'), 700);
       return;
@@ -624,6 +643,7 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
       <div class="pname">${esc(f.name)}</div>
       ${f.brand ? `<div class="muted">${esc(f.brand)}</div>` : ''}
       ${canEdit(lib()) ? '<button type="button" class="link edit-food" data-editfood>Edit food</button>' : ''}
+      ${f.src === 'off' ? '<button type="button" class="link edit-food" data-fix>Fix numbers</button><p class="note gap" hidden></p>' : ''}
       ${us.length > 1 ? `<div class="seg units">${us.map(u => `<button type="button" data-unit="${u}">${UNITS[u].tab}</button>`).join('')}</div>` : ''}
       <div class="qty">
         <button type="button" class="step" data-step="-1">−</button>
@@ -652,6 +672,11 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
       : `Rough guess: I don't know how much a ${unit === 'ml' ? 'milliliter' : UNITS[unit].name.replace(/s$/, '')} of this weighs, so I'm using about ${r1(toBase(f, 1, unit))} g. Grams or ounces are exact.`;
     const chips = UNITS[unit].chips;
     $('.qchips', sh).innerHTML = chips.map(c => `<button type="button" class="chip ${c === qty ? 'on' : ''}" data-q="${c}">${unit === 'g' || unit === 'ml' ? `${c} ${unit}` : fmtQty(c)}</button>`).join('');
+    const gapEl = $('.gap', sh), gap = gaps(f);
+    if (gapEl) {
+      gapEl.hidden = !gap;
+      if (gap) gapEl.innerHTML = `<b>${cap(listOf(gap.keys))} missing.</b> The database has no number, so Plate is counting 0 g. <button type="button" class="link" data-fix>Fill in</button>`;
+    }
     const n = nutr(f, qty, unit);
     $('.totals', sh).innerHTML = `<div class="tk"><b>${r0(n.kcal)}</b> kcal</div>
       <div class="tm"><span class="m-p">Protein <b>${r1(n.p)} g</b></span><span class="m-c">Carbs <b>${r1(n.c)} g</b></span><span class="m-f">Fat <b>${r1(n.f)} g</b></span></div>`;
@@ -672,6 +697,7 @@ function openPortion(food, { meal = guessMeal(), entry = null, onDone } = {}) {
       openCustomFood({ food: lib(), onSaved: saved => { closeSheet(sh); if (saved) openPortion(saved, { meal: m, entry, onDone }); } });
       return;
     }
+    if (t.closest('[data-fix]')) { openFix(f, () => draw(false)); return; }
     if (t.closest('[data-star]')) {
       const l = S.foods[f.id] || remember(f, qty, unit);
       l.fav = !l.fav; save();
@@ -728,7 +754,39 @@ function openQuick(meal) {
   });
 }
 
-// Foods you made yourself: custom, named quick adds and AI estimates. Database foods and basics are not editable.
+// Correct a database food's numbers on this phone. Changes f itself, its saved copy and, if wanted, past entries.
+function openFix(f, onSaved) {
+  const s = f.serving?.kcal != null ? f.serving : null, n = s || f.n100, gap = gaps(f);
+  const logged = entriesOf(f.id).length;
+  const one = gap?.keys.length === 1 && !gap.drink ? gap.keys[0] : '', guess = one ? r0(gap.left / PER_G[one]) : 0;
+  const hint = one ? `The ${guess} g of ${MACRO[one]} is worked out from the calories. If you have the label, use its number.`
+    : gap && !gap.drink ? `${cap(listOf(gap.keys))} ${gap.keys.includes('f') ? `make up the other ${r0(gap.left)} calories.` : `should add up to about ${r0(gap.left / 4)} g together, going by the calories.`}` : '';
+  const box = (k, name) => `<label>${name}<input name="${k}" type="number" inputmode="decimal" step="any" min="0" required value="${k === one ? guess : gap?.keys.includes(k) ? '' : r1(n[k])}"></label>`;
+  const sh = sheet(`
+    <header class="sh-head"><button class="link" data-x>Cancel</button><h2>Fix numbers</h2><span></span></header>
+    <form class="sh-body form">
+      <div class="pname">${esc(f.name)}</div>
+      <p class="muted">For ${esc(s ? servingLabel(f) : `100 ${f.per || 'g'}`)}</p>
+      ${hint ? `<p class="note">${esc(hint)}</p>` : ''}
+      <div class="grid2">${box('kcal', 'Calories')}${box('p', 'Protein (g)')}${box('c', 'Carbs (g)')}${box('f', 'Fat (g)')}</div>
+      ${logged ? `<label class="check"><input type="checkbox" name="past" checked><span>Also fix the ${logged === 1 ? 'entry' : logged + ' entries'} already in your log</span></label>` : ''}
+      <button class="btn big">Save</button>
+    </form>`);
+  $('form', sh).addEventListener('submit', e => {
+    e.preventDefault();
+    const d = Object.fromEntries(new FormData(e.target));
+    const v = { kcal: num(d.kcal), p: num(d.p), c: num(d.c), f: num(d.f) };
+    if (s && f.n100) f.n100 = s.g > 0 ? scale(v, 100 / s.g) : s.kcal > 0 ? scale(v, f.n100.kcal / s.kcal) : f.n100;
+    Object.assign(n, v);
+    f.fixed = true; delete f.miss;
+    const lib = S.foods[f.id];
+    if (lib) Object.assign(lib, JSON.parse(JSON.stringify({ serving: f.serving, n100: f.n100, per: f.per, fixed: true })), { miss: undefined });
+    if (d.past) for (const x of entriesOf(f.id)) if (unitsOf(f).includes(x.unit)) Object.assign(x, roundN(nutr(f, x.qty, x.unit)));
+    save(); render(); closeSheet(sh); onSaved?.(); refreshSheets(); toast('Numbers saved');
+  });
+}
+
+// Foods you made yourself: custom, named quick adds and AI estimates. Database foods get openFix instead; basics are not editable.
 const canEdit = f => !!f && ['custom', 'quick', 'ai'].includes(f.src);
 const entriesOf = id => Object.values(S.days).flat().filter(e => e.foodId === id);
 
@@ -801,10 +859,21 @@ function offToFood(p) {
   const kcalS = n['energy-kcal_serving'] != null && n['energy-kcal_serving'] !== '' ? num(n['energy-kcal_serving']) : kj(n.energy_serving);
   if (kcal100 == null && kcalS == null) return null;
   const sg = num(p.serving_quantity) || null;
+  // A macro per 100 or per serving: some listings use a second carb field, and some fill in only one of the two bases.
+  const miss = [];
+  const macro = (k, ...names) => {
+    const get = b => { for (const x of names) { const v = n[x + b]; if (v != null && v !== '') return num(v); } return null; };
+    let h = get('_100g'), s = get('_serving');
+    if (h == null && s != null && sg) h = s * 100 / sg;
+    if (s == null && h != null && sg) s = h * sg / 100;
+    if (h == null && s == null) miss.push(k);
+    return [h || 0, s || 0];
+  };
+  const P = macro('p', 'proteins'), C = macro('c', 'carbohydrates', 'carbohydrates-total'), F = macro('f', 'fat');
   const f = {
     id: 'off:' + p.code, src: 'off', barcode: String(p.code), name, brand,
-    n100: kcal100 != null ? { kcal: kcal100, p: num(n.proteins_100g), c: num(n.carbohydrates_100g), f: num(n.fat_100g) } : null,
-    serving: null,
+    n100: kcal100 != null ? { kcal: kcal100, p: P[0], c: C[0], f: F[0] } : null,
+    serving: null, miss,
   };
   // Per-serving values follow the serving's own unit, so that wins; then the listing's basis, then how the pack is sold.
   const su = String(p.serving_quantity_unit || '').toLowerCase();
@@ -813,7 +882,7 @@ function offToFood(p) {
     : p.nutrition_data_per === '100ml' || p.product_quantity_unit === 'ml' ? 'ml' : 'g';
   if (p.serving_size || sg) {
     f.serving = { label: String(p.serving_size || `${sg} ${f.per}`).trim(), g: sg || undefined };
-    if (kcalS != null) Object.assign(f.serving, { kcal: kcalS, p: num(n.proteins_serving), c: num(n.carbohydrates_serving), f: num(n.fat_serving) });
+    if (kcalS != null) Object.assign(f.serving, { kcal: kcalS, p: P[1], c: C[1], f: F[1] });
   }
   // Restaurant items named "McDonald's, French Fries, Large" are entered as "100 g", but the numbers are for the whole item.
   if (brand && sg === 100 && f.n100 && plain(name).startsWith(plain(brand) + ' ') && name[brand.length] === ',') {
@@ -842,8 +911,7 @@ async function offSearch(text, signal) {
       const r = await fetchSoon(url, 8000, signal);
       if (!r.ok) throw new Error('HTTP ' + r.status);
       const j = await r.json(), seen = new Set();
-      return (j.hits || j.products || []).map(offToFood).filter(f => {
-        if (!f) return false;
+      return (j.hits || j.products || []).map(offToFood).filter(Boolean).sort((a, b) => !!gaps(a) - !!gaps(b)).filter(f => { // complete listings first
         const p = defaultPortion(f), k = plain(f.name + ' ' + f.brand) + r0(nutr(f, p.qty, p.unit).kcal); // the database has many doubles
         return !seen.has(k) && seen.add(k);
       }).slice(0, 25);
